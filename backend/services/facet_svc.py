@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from db import audit, connect, now_iso
+from services.policy import FACET_FACE_REQUIRED, face_count_met, facet_reject_reason, resolve_face_track
 
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
@@ -32,7 +33,12 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
         raise ValueError("face_count不能为空")
     if data.get("status") in (None, ""):
         raise ValueError("status不能为空")
-    data["face_count"] = float(data["face_count"])
+    data["face_count"] = int(float(data["face_count"]))
+    # 写口同挡：面数未满不得直接落「已琢」（防绕过 re_facet 偷再琢）。
+    from services.policy import validate_status
+    validate_status("facet_cut", data["status"])
+    if data["status"] == "已琢" and not face_count_met(data["face_count"]):
+        raise ValueError(facet_reject_reason(data["face_count"]))
 
     data["created_at"] = now_iso()
     data["updated_at"] = now_iso()
@@ -63,6 +69,9 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     old = get_item(item_id)
     if not old:
         raise ValueError("记录不存在")
+    # 面数未满禁写「已琢」——精琢席对本表所有写口生效。
+    if status == "已琢" and not face_count_met(old.get("face_count")):
+        raise ValueError(facet_reject_reason(old.get("face_count")))
     with connect() as conn:
         conn.execute(
             "UPDATE facet_cut SET status=?, updated_at=? WHERE id=?",
@@ -74,6 +83,145 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     if not item:
         raise ValueError("记录不存在")
     return item
+
+
+def re_facet(item_id: int, actor: str, track: str | None = None) -> dict[str, Any]:
+    """精琢席对单条精琢记录的执行再琢。
+
+    FC-RUB-04：面数未满禁再琢。拒因落精琢芯片后抛出；达标才动正式列。
+    同一原石两端同刻再琢只允许单轨入账（BEGIN IMMEDIATE 串行化）。
+    """
+    picked = resolve_face_track(track)
+    done_at = now_iso()
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM facet_cut WHERE id=?", (item_id,)).fetchone()
+        if not row:
+            conn.commit()
+            raise ValueError("记录不存在")
+        item = dict(row)
+        stone_no = str(item.get("stone_no") or "")
+        reason = facet_reject_reason(item.get("face_count"))
+        if reason:
+            _log_chip(conn, item_id, stone_no, "未满", 0, reason, actor, done_at)
+            conn.commit()
+            raise ValueError(reason)
+        if str(item.get("status") or "") == "已琢":
+            reason = "已琢不可重复再琢"
+            _log_chip(conn, item_id, stone_no, "再琢", 0, reason, actor, done_at)
+            conn.commit()
+            raise ValueError(reason)
+        if picked == "shadow":
+            # 影子轨：记入琢台夹层册分流，不动正式列与面数指纹。
+            _log_chip(conn, item_id, stone_no, "影子", 0, f"面数达标（{int(item.get('face_count') or 0)}），影子轨分流", actor, done_at)
+            conn.commit()
+        else:
+            # 尺轨：达标写入正式列；条件更新保证并发下只有一端改得动。
+            cur = conn.execute(
+                "UPDATE facet_cut SET status='已琢', updated_at=? WHERE id=? AND status!='已琢'",
+                (done_at, item_id),
+            )
+            if cur.rowcount != 1:
+                reason = "已琢不可重复再琢"
+                _log_chip(conn, item_id, stone_no, "再琢", 0, reason, actor, done_at)
+                conn.commit()
+                raise ValueError(reason)
+            _log_chip(conn, item_id, stone_no, "再琢", 1, "", actor, done_at)
+            conn.commit()
+    audit("facet_cut", item_id, "re_facet", f"再琢轨道={picked}", actor)
+    item = get_item(item_id)
+    if not item:
+        raise ValueError("记录不存在")
+    return item
+
+
+def _log_chip(conn, facet_id: int, stone_no: str, side: str, accepted: int, reason: str, actor: str, ts: str) -> None:
+    conn.execute(
+        "INSERT INTO facet_chip_log(facet_id, stone_no, side, accepted, reason, actor, created_at) VALUES (?,?,?,?,?,?,?)",
+        (facet_id, stone_no, side, accepted, reason, actor, ts),
+    )
+
+
+def facet_chip(item_id: int) -> dict[str, Any]:
+    """精琢芯片：读单条记录的面数与最近一次再琢结论（含拒因）。"""
+    item = get_item(item_id)
+    if not item:
+        raise ValueError("记录不存在")
+    with connect() as conn:
+        log = conn.execute(
+            "SELECT * FROM facet_chip_log WHERE facet_id=? ORDER BY id DESC LIMIT 1", (item_id,)
+        ).fetchone()
+    met = face_count_met(item.get("face_count"))
+    last_reason = str(log["reason"]) if log else ""
+    re_facetable = met and str(item.get("status") or "") != "已琢"
+    return {
+        "facet_id": item_id,
+        "stone_no": item.get("stone_no"),
+        "face_count": int(item.get("face_count") or 0),
+        "required": FACET_FACE_REQUIRED,
+        "met": met,
+        "re_facetable": re_facetable,
+        "last_reject_reason": last_reason if not met or str(item.get("status") or "") == "已琢" else "",
+    }
+
+
+def chip_map() -> list[dict[str, Any]]:
+    return [facet_chip(int(r["id"])) for r in list_items(500)]
+
+
+def re_facet_queue() -> list[dict[str, Any]]:
+    """再琢列：面数未满边落「未满」，已琢边落「再琢」，两者不叠套。"""
+    out: list[dict[str, Any]] = []
+    for r in list_items(500):
+        stone_no = str(r.get("stone_no") or "")
+        faces = int(r.get("face_count") or 0)
+        reason = facet_reject_reason(faces)
+        if reason:
+            out.append({"facet_id": int(r["id"]), "stone_no": stone_no, "side": "未满", "face_count": faces, "reason": reason})
+        elif str(r.get("status") or "") == "已琢":
+            out.append({"facet_id": int(r["id"]), "stone_no": stone_no, "side": "再琢", "face_count": faces, "reason": ""})
+    return out
+
+
+def write_back_face_ruler(payload: dict[str, Any]) -> dict[str, Any]:
+    """面数尺物化包只写不收：禁止外部刷回改写尺值。"""
+    raise ValueError("面数尺物化包拒刷回写：达标线只由 policy.FACET_FACE_REQUIRED 定义")
+
+
+def facet_ledger(item_id: int) -> dict[str, Any]:
+    """琢台夹层册：分流正式再琢 / 影子轨 / 拒收三类流水。"""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM facet_chip_log WHERE facet_id=? ORDER BY id", (item_id,)
+        ).fetchall()
+    records = [dict(r) for r in rows]
+    return {
+        "facet_id": item_id,
+        "accepted": sum(1 for r in records if r["accepted"] and r["side"] == "再琢"),
+        "shadow": sum(1 for r in records if r["side"] == "影子"),
+        "rejected": sum(1 for r in records if not r["accepted"]),
+        "rows": records,
+    }
+
+
+def facet_ledger_check(item_id: int) -> dict[str, Any]:
+    """双写跨表账实联剔：夹层册正式笔数与精琢册状态须对得上。"""
+    item = get_item(item_id)
+    if not item:
+        raise ValueError("记录不存在")
+    ledger = facet_ledger(item_id)
+    status = str(item.get("status") or "")
+    if status == "已琢":
+        ok = ledger["accepted"] == 1
+    else:
+        ok = ledger["accepted"] == 0
+    return {
+        "ok": ok,
+        "facet_id": item_id,
+        "status": status,
+        "accepted": ledger["accepted"],
+        "shadow": ledger["shadow"],
+    }
 
 
 def search_keyword(kw: str) -> list[dict[str, Any]]:
@@ -91,14 +239,19 @@ def summarize() -> dict[str, Any]:
         st = str(r.get("status") or "未知")
         by[st] = by.get(st, 0) + 1
     return {"title": "精琢面", "total": len(rows), "by_status": by}
-
-
 def page_bundle() -> dict[str, Any]:
     return {
         "service": "facet_svc.py",
         "title": "精琢面",
         "table": "facet_cut",
         "summary": summarize(),
+        "face_ruler": {
+            "required": FACET_FACE_REQUIRED,
+            "track": "ruler",
+            "writable": False,
+            "note": "面数尺达标后物化入切面包；只读，拒外部刷回写。",
+        },
+        "re_facet_queue": re_facet_queue(),
         "note": "精琢面写口只服务本工序；下游可读须走 gem_gate 联读。",
     }
 

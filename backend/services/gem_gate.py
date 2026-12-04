@@ -3,6 +3,7 @@
 from __future__ import annotations
 from typing import Any
 from db import connect
+from services.policy import FACET_FACE_REQUIRED, face_count_met, facet_reject_reason
 
 def _one(sql: str, args: tuple[Any, ...]) -> dict[str, Any] | None:
     with connect() as conn:
@@ -46,8 +47,36 @@ def rough_done(stone_no: str) -> bool:
     return bool(r and r.get("status") == "粗磨完工")
 
 def facet_aligned(stone_no: str) -> bool:
+    """精琢齐套灯：只读精琢册最新一条，面数尺与 policy 同源。"""
     f = latest_facet(stone_no)
-    return bool(f and f.get("status") == "精琢齐" and int(f.get("face_count") or 0) >= 52)
+    return bool(f and f.get("status") in ("精琢齐", "已琢") and face_count_met(f.get("face_count")))
+
+def facet_lamp(stone_no: str) -> dict[str, Any]:
+    """精琢齐套灯 + 面数尺读数。未满不得涂成可再琢（失败测乙）。"""
+    f = latest_facet(stone_no)
+    if not f:
+        return {
+            "stone_no": stone_no, "has_facet": False, "met": False, "lit": False,
+            "re_facetable": False, "required": FACET_FACE_REQUIRED,
+            "face_count": 0, "reason": "尚无精琢记录",
+        }
+    faces = int(f.get("face_count") or 0)
+    met = face_count_met(faces)
+    status = str(f.get("status") or "")
+    reason = facet_reject_reason(faces)
+    if status in ("精琢齐", "已琢") and met:
+        reason = "面数已满，齐套灯亮" if status == "精琢齐" else "已再琢入账"
+    return {
+        "stone_no": stone_no,
+        "has_facet": True,
+        "facet_id": int(f.get("id") or 0),
+        "face_count": faces,
+        "required": FACET_FACE_REQUIRED,
+        "met": met,
+        "lit": bool(met and status in ("精琢齐", "已琢")),
+        "re_facetable": bool(met and status != "已琢"),
+        "reason": reason,
+    }
 
 def clarity_pass(stone_no: str) -> bool:
     c = latest_clarity(stone_no)

@@ -9,8 +9,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-DATA_DIR = Path(os.environ.get("GEMFACET_DATA", "/data"))
-DB_PATH = DATA_DIR / "gemfacet.sqlite3"
+DEFAULT_DATA_DIR = Path(__file__).resolve().parents[1] / "data"
+
+def data_dir() -> Path:
+    """解析时的数据目录：容器内走 GEMFACET_DATA，本地直跑落到仓库 data/。"""
+    return Path(os.environ.get("GEMFACET_DATA", str(DEFAULT_DATA_DIR)))
+
+def db_path() -> Path:
+    return data_dir() / "gemfacet.sqlite3"
+
+DATA_DIR = data_dir()
+DB_PATH = db_path()
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS stone_intake (
@@ -103,6 +112,16 @@ CREATE TABLE IF NOT EXISTS cert_seal (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS facet_chip_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    facet_id INTEGER NOT NULL,
+    stone_no TEXT NOT NULL,
+    side TEXT NOT NULL,
+    accepted INTEGER NOT NULL DEFAULT 0,
+    reason TEXT NOT NULL DEFAULT '',
+    actor TEXT NOT NULL DEFAULT 'system',
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS audit_trail (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     entity TEXT NOT NULL,
@@ -123,15 +142,15 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 def ensure_db() -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(DB_PATH) as conn:
+    data_dir().mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db_path()) as conn:
         conn.executescript(SCHEMA_SQL)
         conn.commit()
 
 @contextmanager
 def connect() -> Iterator[sqlite3.Connection]:
     ensure_db()
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(db_path())
     conn.row_factory = sqlite3.Row
     try:
         yield conn
@@ -167,7 +186,7 @@ def recent_audit(limit: int = 30) -> list[dict[str, Any]]:
 def health_snapshot() -> dict[str, Any]:
     return {
         "ok": True,
-        "db": str(DB_PATH),
+        "db": str(db_path()),
         "counts": {t: count_table(t) for t in BUSINESS_TABLES},
         "hist": {t: table_status_histogram(t) for t in BUSINESS_TABLES},
         "chain": "stone→plan→rough→facet→clarity→carat→mount→cert",

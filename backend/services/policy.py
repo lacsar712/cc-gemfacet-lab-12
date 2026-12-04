@@ -7,7 +7,7 @@ ALLOWED_STATUS = {
     "stone_intake": {"待点收", "已点收"},
     "cut_plan": {"试切", "正式切向"},
     "rough_grind": {"待开磨", "粗磨中", "粗磨完工"},
-    "facet_cut": {"精琢中", "精琢齐"},
+    "facet_cut": {"精琢中", "精琢齐", "已琢"},
     "clarity_grade": {"待鉴", "净度已过", "退琢"},
     "carat_weigh": {"未复称", "已复称"},
     "mount_issue": {"草稿出证", "已出证"},
@@ -15,11 +15,17 @@ ALLOWED_STATUS = {
 }
 RANKS = {"待定", "FL", "VVS", "VS", "SI", "退琢档"}
 
+# FC-RUB-04 · 面数尺唯一口径。facet_svc 拒收、gem_gate 灯、面数页同读此值。
+FACET_FACE_REQUIRED = 52
+# 再琢前须择面数轨：尺轨（默认）或影子轨。
+FACET_TRACKS = ("ruler", "shadow")
+FACET_TRACK_DEFAULT = "ruler"
+
 PAGE_HINTS = {
     "stones": "待点收原石不得立切向规划。",
     "plans": "试切可改；正式切向后才开粗磨。",
     "roughs": "粗磨中禁改目标腰棱；未完禁精琢。",
-    "facets": "面数未满禁鉴级；未齐禁净度。",
+    "facets": "面数未满禁再琢，也禁鉴级；齐套后方可净度鉴级。",
     "clarities": "净度未过禁克拉复称；退琢禁封证书。",
     "carats": "未复称禁镶托出证。",
     "mounts": "草稿出证不得对外冒充已封存。",
@@ -32,6 +38,26 @@ def validate_status(table: str, status: str) -> None:
         raise ValueError(f"未知表 {table}")
     if status not in allowed:
         raise ValueError(f"状态「{status}」非法，允许：{' / '.join(sorted(allowed))}")
+
+def face_count_met(face_count: Any) -> bool:
+    """面数是否达尺。全站只认这一处口径。"""
+    try:
+        return int(face_count or 0) >= FACET_FACE_REQUIRED
+    except (TypeError, ValueError):
+        return False
+
+def facet_reject_reason(face_count: Any) -> str:
+    """面数未满时的统一拒因文本；达标则返回空串。"""
+    if face_count_met(face_count):
+        return ""
+    return f"面数未满（{int(face_count or 0)}/{FACET_FACE_REQUIRED}），禁再琢"
+
+def resolve_face_track(track: str | None) -> str:
+    """再琢前须择面数轨；未择默认尺轨，非法轨道直接拒。"""
+    picked = (track or FACET_TRACK_DEFAULT).strip().lower()
+    if picked not in FACET_TRACKS:
+        raise ValueError(f"未知面数轨「{track}」，允许：{' / '.join(FACET_TRACKS)}")
+    return picked
 
 def validate_rank(rank: str) -> None:
     if rank not in RANKS:
@@ -55,6 +81,11 @@ def policy_bundle() -> dict[str, Any]:
     return {
         "allowed_status": {k: sorted(v) for k, v in ALLOWED_STATUS.items()},
         "ranks": sorted(RANKS),
+        "face_ruler": {
+            "required": FACET_FACE_REQUIRED,
+            "tracks": list(FACET_TRACKS),
+            "default_track": FACET_TRACK_DEFAULT,
+        },
         "page_hints": [{"slug": k, "hint": v} for k, v in PAGE_HINTS.items()],
         "seal_gates": seal_gate_text(),
         "note": "本台不使用扣留匣/齐套贯验/放行证/溶样插标语义。",

@@ -206,6 +206,20 @@ def _resource(name: str, tail: list[str]) -> bytes:
         except ValueError as exc:
             return _json({"detail": str(exc)}, 400)
         return _json({"ok": True, "item": item})
+    if len(tail) == 2 and tail[1] == "re-facet" and method == "POST":
+        u = _writer()
+        try:
+            item = svc.re_facet(int(tail[0]), u["username"], _body().get("track"))
+        except ValueError as exc:
+            return _json({"detail": str(exc)}, 400)
+        return _json({"ok": True, "item": item})
+    if len(tail) == 2 and tail[1] == "chip" and method == "GET":
+        _user()
+        try:
+            chip = svc.facet_chip(int(tail[0]))
+        except ValueError as exc:
+            return _json({"detail": str(exc)}, 404)
+        return _json({"chip": chip})
     raise cherrypy.HTTPError(404)
 
 
